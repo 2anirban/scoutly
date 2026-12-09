@@ -1,13 +1,18 @@
 """Scoutly FastAPI application entrypoint."""
 import time
 import uuid
+from typing import Optional
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.db import check_db_connection
+from app import schemas, services
+from app.auth import get_current_candidate, require_owner
+from app.db import check_db_connection, get_db
 from app.logging_config import configure_logging, trace_id_ctx
+from app.models import Candidate
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MB request body cap (SPEC.md budget)
 logger = configure_logging()
@@ -106,3 +111,79 @@ def readyz():
             detail="Database unavailable",
         )
     return {"status": "ready", "database": "ok"}
+
+
+@app.post(
+    "/auth/signup",
+    response_model=schemas.CandidateResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Auth"],
+)
+def signup(payload: schemas.CandidateSignup, db: Session = Depends(get_db)):
+    return services.signup_candidate(db, payload)
+
+
+@app.post(
+    "/auth/login",
+    response_model=schemas.TokenResponse,
+    tags=["Auth"],
+)
+def login(payload: schemas.LoginRequest, db: Session = Depends(get_db)):
+    return services.authenticate_candidate(db, payload)
+
+
+@app.get(
+    "/candidates/{candidate_id}",
+    response_model=schemas.CandidateResponse,
+    tags=["Candidates"],
+)
+def get_candidate(
+    candidate_id: int,
+    current_candidate: Candidate = Depends(get_current_candidate),
+):
+    return require_owner(current_candidate, candidate_id)
+
+
+@app.patch(
+    "/candidates/{candidate_id}",
+    response_model=schemas.CandidateResponse,
+    tags=["Candidates"],
+)
+def update_candidate(
+    candidate_id: int,
+    payload: schemas.CandidateUpdate,
+    current_candidate: Candidate = Depends(get_current_candidate),
+    db: Session = Depends(get_db),
+):
+    owner = require_owner(current_candidate, candidate_id)
+    return services.update_candidate(db, owner, payload)
+
+
+@app.post(
+    "/candidates/{candidate_id}/delete-approval",
+    response_model=schemas.DeleteApprovalResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Candidates"],
+)
+def create_delete_approval(
+    candidate_id: int,
+    current_candidate: Candidate = Depends(get_current_candidate),
+):
+    owner = require_owner(current_candidate, candidate_id)
+    approval_id = services.grant_candidate_delete_approval(owner)
+    return schemas.DeleteApprovalResponse(approval_id=approval_id, candidate_id=owner.id)
+
+
+@app.delete(
+    "/candidates/{candidate_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Candidates"],
+)
+def delete_candidate(
+    candidate_id: int,
+    x_approval_id: Optional[str] = Header(default=None, alias="X-Approval-Id"),
+    current_candidate: Candidate = Depends(get_current_candidate),
+    db: Session = Depends(get_db),
+):
+    owner = require_owner(current_candidate, candidate_id)
+    services.delete_candidate_guarded(db, owner, x_approval_id)

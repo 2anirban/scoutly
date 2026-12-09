@@ -9,6 +9,25 @@ on:
 jobs:
   deterministic-checks:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: scoutly
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/scoutly
+      JWT_SECRET_KEY: ci-test-secret-key-32-chars-minimum
+
     steps:
       - uses: actions/checkout@v4
 
@@ -24,14 +43,17 @@ jobs:
       - name: 1. Lint & Style Check (matches .pre-commit-config.yaml ruff rev)
         run: ruff check .
 
-      - name: 2. Unit & AI-Blind-Spot Guard Tests
+      - name: 2. Apply Alembic Migrations Against CI Postgres
+        run: alembic upgrade head
+
+      - name: 3. Unit, DB & AI-Blind-Spot Guard Tests
         run: pytest -v
 
-      - name: 3. Adversarial Security Evals
+      - name: 4. Adversarial Security Evals
         run: python -m evals.security_evals
 
-      - name: 4. Agent Trajectory Evals
+      - name: 5. Agent Trajectory Evals
         run: python -m evals.trajectory_evals
 
-      - name: 5. Dependency Supply-Chain Audit (CVEs)
+      - name: 6. Dependency Supply-Chain Audit (CVEs)
         run: pip-audit -r requirements.txt
