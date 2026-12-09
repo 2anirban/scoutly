@@ -17,13 +17,18 @@ load_dotenv()
 
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_MINUTES = 60
-_DEFAULT_DEV_SECRET = "scoutly-dev-only-change-me-in-env-32bytes"
+MIN_JWT_SECRET_BYTES = 32
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def _jwt_secret() -> str:
-    return os.getenv("JWT_SECRET_KEY", _DEFAULT_DEV_SECRET)
+    secret = os.getenv("JWT_SECRET_KEY", "").strip()
+    if len(secret.encode("utf-8")) < MIN_JWT_SECRET_BYTES:
+        raise RuntimeError(
+            f"JWT_SECRET_KEY must be set and at least {MIN_JWT_SECRET_BYTES} bytes long."
+        )
+    return secret
 
 
 def hash_password(plain_password: str) -> str:

@@ -3,11 +3,14 @@ import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
+from app.auth import create_access_token
 from app.db import SessionLocal
 from app.main import app
-from app.models import Candidate
+from app.models import Candidate, JobMatch
+from app.one_way_doors import OneWayDoorBlockedError, approval_store, execute_agent_action
+from app.rate_limit import delete_approval_rate_limiter
 
 
 def _signup_payload(prefix: str, password: str = "StrongPass123!") -> dict:
@@ -28,8 +31,10 @@ def _signup_payload(prefix: str, password: str = "StrongPass123!") -> dict:
 
 @pytest.fixture
 def created_candidate_ids():
+    delete_approval_rate_limiter.reset()
     ids: list[int] = []
     yield ids
+    delete_approval_rate_limiter.reset()
     if ids:
         db = SessionLocal()
         try:
@@ -149,7 +154,28 @@ def test_one_way_door_blocks_unapproved_and_spoofed_delete(created_candidate_ids
     )
     assert r_spoof.status_code == 403
 
-    # 3. Mint real out-of-band approval -> DELETE succeeds 204
+    # 3. Seed a JobMatch to verify cascading delete wipes child rows too
+    db = SessionLocal()
+    try:
+        job = JobMatch(
+            candidate_id=cand["id"],
+            title="Cascade Role",
+            company="CascadeCo",
+            location="Remote",
+            work_mode="Remote",
+            apply_url=f"https://jobs.example.com/cascade-{uuid.uuid4().hex[:6]}",
+            match_score=80,
+            why_it_fits="Test cascade.",
+            matched_skills=["Python"],
+            status="discovered",
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+    finally:
+        db.close()
+
+    # 4. Mint real out-of-band approval -> DELETE succeeds 204
     r_apr = client.post(f"/candidates/{cand['id']}/delete-approval", headers=headers)
     assert r_apr.status_code == 201
     approval_id = r_apr.json()["approval_id"]
@@ -160,5 +186,39 @@ def test_one_way_door_blocks_unapproved_and_spoofed_delete(created_candidate_ids
     assert r_del.status_code == 204
     created_candidate_ids.remove(cand["id"])
 
-    # 4. Candidate is gone (token now fails auth with 401)
+    # 5. Replaying the consumed approval_id MUST fail!
+    with pytest.raises(OneWayDoorBlockedError):
+        execute_agent_action(
+            "delete_candidate",
+            {"candidate_id": cand["id"]},
+            approval_store=approval_store,
+            approval_id=approval_id,
+        )
+
+    # 6. Candidate AND cascaded JobMatch are gone
     assert client.get(f"/candidates/{cand['id']}", headers=headers).status_code == 401
+    db = SessionLocal()
+    try:
+        assert db.scalars(select(JobMatch).where(JobMatch.id == job_id)).first() is None
+    finally:
+        db.close()
+
+
+def test_patch_explicit_null_on_not_null_column_returns_422(created_candidate_ids):
+    client = TestClient(app)
+    cand, token = _signup_and_login(client, created_candidate_ids, "patchnull")
+    r = client.patch(
+        f"/candidates/{cand['id']}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"target_role": None, "skills": None},
+    )
+    assert r.status_code == 422
+
+
+def test_short_or_missing_jwt_secret_raises_runtime_error(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "too-short")
+    with pytest.raises(RuntimeError):
+        create_access_token(1)
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    with pytest.raises(RuntimeError):
+        create_access_token(1)

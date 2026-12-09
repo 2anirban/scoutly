@@ -55,6 +55,13 @@ class CandidateUpdate(BaseModel):
     skills: Optional[List[str]] = None
     extra_preferences: Optional[str] = None
 
+    @field_validator("full_name", "target_role", "experience_level", "work_mode", "skills", mode="before")
+    @classmethod
+    def reject_explicit_null_on_not_null_fields(cls, value):
+        if value is None:
+            raise ValueError("This field cannot be set to null.")
+        return value
+
 
 class CandidateResponse(CandidateBase):
     id: int
