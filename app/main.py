@@ -1,9 +1,9 @@
 """Scoutly FastAPI application entrypoint."""
 import time
 import uuid
-from typing import Optional
+from typing import List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -203,3 +203,49 @@ def scout_jobs(
     owner = require_owner(current_candidate, candidate_id)
     scout_rate_limiter.enforce(owner.id)
     return services.run_job_scout_for_candidate(db, owner)
+
+
+@app.get(
+    "/candidates/{candidate_id}/jobs",
+    response_model=List[schemas.JobMatchResponse],
+    tags=["Job Matches"],
+)
+def list_jobs(
+    candidate_id: int,
+    status_filter: Optional[schemas.JobStatus] = Query(default=None, alias="status"),
+    current_candidate: Candidate = Depends(get_current_candidate),
+    db: Session = Depends(get_db),
+):
+    owner = require_owner(current_candidate, candidate_id)
+    return services.list_candidate_jobs(db, owner.id, status_filter=status_filter)
+
+
+@app.patch(
+    "/candidates/{candidate_id}/jobs/{job_id}/status",
+    response_model=schemas.JobMatchResponse,
+    tags=["Job Matches"],
+)
+def update_job_status(
+    candidate_id: int,
+    job_id: int,
+    payload: schemas.JobMatchStatusUpdate,
+    current_candidate: Candidate = Depends(get_current_candidate),
+    db: Session = Depends(get_db),
+):
+    owner = require_owner(current_candidate, candidate_id)
+    return services.update_job_status(db, owner.id, job_id, payload.status)
+
+
+@app.delete(
+    "/candidates/{candidate_id}/jobs/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Job Matches"],
+)
+def delete_job(
+    candidate_id: int,
+    job_id: int,
+    current_candidate: Candidate = Depends(get_current_candidate),
+    db: Session = Depends(get_db),
+):
+    owner = require_owner(current_candidate, candidate_id)
+    services.delete_job_match(db, owner.id, job_id)
