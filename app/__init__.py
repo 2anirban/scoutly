@@ -1,0 +1,1 @@
+"""Scoutly backend application package."""

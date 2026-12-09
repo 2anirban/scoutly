@@ -1,0 +1,37 @@
+name: Scoutly AI Verification Gate
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+
+jobs:
+  deterministic-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & pinned verification tools
+        run: |
+          pip install -r requirements.txt
+          pip install pytest==8.4.2 ruff==0.15.21 pip-audit==2.8.0
+
+      - name: 1. Lint & Style Check (matches .pre-commit-config.yaml ruff rev)
+        run: ruff check .
+
+      - name: 2. Unit & AI-Blind-Spot Guard Tests
+        run: pytest -v
+
+      - name: 3. Adversarial Security Evals
+        run: python -m evals.security_evals
+
+      - name: 4. Agent Trajectory Evals
+        run: python -m evals.trajectory_evals
+
+      - name: 5. Dependency Supply-Chain Audit (CVEs)
+        run: pip-audit -r requirements.txt
