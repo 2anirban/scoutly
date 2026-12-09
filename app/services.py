@@ -1,5 +1,6 @@
-"""Business logic layer for Scoutly Auth and Candidate CRUD."""
-from typing import Optional
+"""Business logic layer for Scoutly Auth, Candidate CRUD, and LangGraph Job Scouting."""
+import os
+from typing import List, Optional
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -7,13 +8,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import create_access_token, hash_password, verify_password
-from app.models import Candidate
+from app.graph import scout_graph
+from app.models import Candidate, JobMatch
 from app.one_way_doors import (
     OneWayDoorBlockedError,
     approval_store,
     execute_agent_action,
 )
 from app.schemas import CandidateSignup, CandidateUpdate, LoginRequest
+from app.security import is_safe_public_url, strip_external_markdown_images
 
 
 def signup_candidate(db: Session, payload: CandidateSignup) -> Candidate:
@@ -102,3 +105,93 @@ def delete_candidate_guarded(
 
     db.delete(candidate)
     db.commit()
+
+
+def _agent_scout_enabled() -> bool:
+    return os.getenv("AGENT_SCOUT_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+
+
+def run_job_scout_for_candidate(db: Session, candidate: Candidate) -> dict:
+    candidate_id = candidate.id
+
+    # 1-Click Kill-Switch: degrade cleanly to cached DB matches in <100ms
+    if not _agent_scout_enabled():
+        cached_jobs = list(
+            db.scalars(
+                select(JobMatch)
+                .where(JobMatch.candidate_id == candidate_id)
+                .order_by(JobMatch.match_score.desc())
+            ).all()
+        )
+        return {
+            "candidate_id": candidate_id,
+            "agent_summary": "AI scouting is temporarily disabled; returning cached matches.",
+            "attempts_used": 0,
+            "degraded": True,
+            "jobs_found": cached_jobs,
+        }
+
+    initial_state = {
+        "candidate_profile": {
+            "full_name": candidate.full_name,
+            "target_role": candidate.target_role,
+            "experience_level": candidate.experience_level,
+            "work_mode": candidate.work_mode,
+            "preferred_location": candidate.preferred_location,
+            "expected_salary": candidate.expected_salary,
+            "skills": list(candidate.skills),
+            "extra_preferences": candidate.extra_preferences,
+        },
+        "search_queries": [],
+        "raw_results": [],
+        "evaluated_jobs": [],
+        "agent_summary": "",
+        "attempts": 0,
+        "trajectory": [],
+    }
+
+    # Release the DB transaction/connection back to the pool during slow LLM + Tavily calls
+    db.rollback()
+
+    final_state = scout_graph.invoke(initial_state)
+
+    saved_matches: List[JobMatch] = []
+    for job in final_state.get("evaluated_jobs", []):
+        apply_url = str(job.get("apply_url", "")).strip()
+        if not apply_url or not is_safe_public_url(apply_url):
+            continue
+
+        salary_val = job.get("salary")
+        match = JobMatch(
+            candidate_id=candidate_id,
+            title=str(job["title"])[:200],
+            company=str(job["company"])[:150],
+            location=str(job.get("location", "Flexible"))[:150],
+            work_mode=str(job.get("work_mode", "Unknown"))[:50],
+            salary=str(salary_val)[:100] if salary_val else None,
+            apply_url=apply_url,
+            match_score=max(0, min(100, int(job["match_score"]))),
+            why_it_fits=strip_external_markdown_images(str(job["why_it_fits"])),
+            matched_skills=list(job.get("matched_skills", [])),
+            status="discovered",
+        )
+        try:
+            with db.begin_nested():
+                db.add(match)
+                db.flush()
+            saved_matches.append(match)
+        except IntegrityError:
+            # Duplicate (candidate_id, apply_url) safely skipped via SAVEPOINT rollback
+            continue
+
+    db.commit()
+    for match in saved_matches:
+        db.refresh(match)
+
+    return {
+        "candidate_id": candidate_id,
+        "agent_summary": strip_external_markdown_images(str(final_state.get("agent_summary", ""))),
+        "attempts_used": int(final_state.get("attempts", 1)),
+        "degraded": False,
+        "jobs_found": saved_matches,
+    }

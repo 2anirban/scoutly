@@ -13,6 +13,7 @@ from app.auth import get_current_candidate, require_owner
 from app.db import check_db_connection, get_db
 from app.logging_config import configure_logging, trace_id_ctx
 from app.models import Candidate
+from app.rate_limit import scout_rate_limiter
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MB request body cap (SPEC.md budget)
 logger = configure_logging()
@@ -187,3 +188,18 @@ def delete_candidate(
 ):
     owner = require_owner(current_candidate, candidate_id)
     services.delete_candidate_guarded(db, owner, x_approval_id)
+
+
+@app.post(
+    "/candidates/{candidate_id}/scout",
+    response_model=schemas.AgentScoutResponse,
+    tags=["AI Job Agent"],
+)
+def scout_jobs(
+    candidate_id: int,
+    current_candidate: Candidate = Depends(get_current_candidate),
+    db: Session = Depends(get_db),
+):
+    owner = require_owner(current_candidate, candidate_id)
+    scout_rate_limiter.enforce(owner.id)
+    return services.run_job_scout_for_candidate(db, owner)
