@@ -39,6 +39,28 @@ def test_request_body_over_1mb_returns_413():
     oversized = b"x" * (1024 * 1024 + 10)
     resp = client.post("/healthz", content=oversized, headers={"Content-Type": "application/octet-stream"})
     assert resp.status_code == 413
+    assert resp.headers.get("X-Trace-Id")
+
+
+def test_chunked_streaming_body_over_1mb_without_content_length_returns_413():
+    client = TestClient(app)
+
+    def _chunks():
+        chunk = b"a" * (256 * 1024)
+        for _ in range(5):  # 1.25 MB streamed without Content-Length
+            yield chunk
+
+    resp = client.post("/auth/login", content=_chunks(), headers={"Content-Type": "application/json"})
+    assert resp.status_code == 413
+    assert resp.headers.get("X-Trace-Id")
+
+
+def test_untrusted_trace_id_header_is_sanitized():
+    client = TestClient(app)
+    resp = client.get("/healthz", headers={"X-Trace-Id": "bad\r\ninjection;drop table"})
+    assert resp.status_code == 200
+    assert resp.headers["X-Trace-Id"] != "bad\r\ninjection;drop table"
+    assert len(resp.headers["X-Trace-Id"]) == 36
 
 
 def test_models_define_required_constraints_and_indexes():
@@ -63,19 +85,23 @@ def test_json_log_formatter_emits_trace_id_and_scrubs_secrets():
     token = trace_id_ctx.set("trace-abc-123")
     try:
         formatter = JsonFormatter()
+        fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart12345"
         record = logging.LogRecord(
             name="scoutly",
             level=logging.INFO,
             pathname=__file__,
             lineno=1,
-            msg="auth header Bearer super_secret_jwt_123 and key tvly-dev-secret999",
+            msg=(
+                f"Bearer super_secret_jwt_123 tvly-dev-secret999 {fake_jwt} "
+                "postgresql+psycopg2://postgres:mySuperPass@localhost:5433/scoutly"
+            ),
             args=(),
             exc_info=None,
         )
         payload = json.loads(formatter.format(record))
         assert payload["trace_id"] == "trace-abc-123"
-        assert "super_secret_jwt_123" not in payload["message"]
-        assert "tvly-dev-secret999" not in payload["message"]
+        for leaked in ("super_secret_jwt_123", "tvly-dev-secret999", "signaturepart12345", "mySuperPass"):
+            assert leaked not in payload["message"]
         assert "[REDACTED]" in payload["message"]
     finally:
         trace_id_ctx.reset(token)

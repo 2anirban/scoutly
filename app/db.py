@@ -1,4 +1,4 @@
-"""PostgreSQL SQLAlchemy 2.0 engine, session factory, Base, and health probe."""
+"""PostgreSQL SQLAlchemy 2.0 engine (with connect timeout), session factory, Base, and health probe."""
 import os
 from typing import Generator
 
@@ -13,12 +13,14 @@ DATABASE_URL = os.getenv(
     "DATABASE_URL",
     "postgresql+psycopg2://postgres:postgres@localhost:5432/scoutly",
 )
+DB_CONNECT_TIMEOUT_SECONDS = 5
 
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
     pool_size=5,
     max_overflow=10,
+    connect_args={"connect_timeout": DB_CONNECT_TIMEOUT_SECONDS},
     echo=False,
 )
 

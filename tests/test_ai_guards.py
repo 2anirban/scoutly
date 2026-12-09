@@ -132,3 +132,39 @@ def test_no_wildcard_cors_with_credentials():
                     f"{path}:{node.lineno} -> wildcard `allow_origins=['*']` with `allow_credentials=True`!"
                 )
     assert not violations, "\n".join(violations)
+
+
+def test_no_hardcoded_jwt_secret_fallback_in_auth():
+    """Kaizen guard: FAILS RED if app/auth.py supplies a non-empty default secret to JWT_SECRET_KEY."""
+    auth_path = APP_DIR / "auth.py"
+    if not auth_path.exists():
+        return
+    tree = ast.parse(auth_path.read_text(encoding="utf-8"), filename=str(auth_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr == "getenv":
+                if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "JWT_SECRET_KEY":
+                    if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value != "":
+                        raise AssertionError(
+                            f"{auth_path}:{node.lineno} -> hardcoded fallback secret for JWT_SECRET_KEY!"
+                        )
+
+
+def test_db_engine_and_llm_configure_explicit_timeouts():
+    """Kaizen guard: FAILS RED if create_engine omits connect_args or ChatGoogleGenerativeAI omits timeout/max_retries."""
+    db_path = APP_DIR / "db.py"
+    if db_path.exists():
+        tree = ast.parse(db_path.read_text(encoding="utf-8"), filename=str(db_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "create_engine":
+                kw_names = {kw.arg for kw in node.keywords}
+                assert "connect_args" in kw_names, f"{db_path}:{node.lineno} -> create_engine() missing connect_args timeout"
+
+    graph_path = APP_DIR / "graph.py"
+    if graph_path.exists():
+        tree = ast.parse(graph_path.read_text(encoding="utf-8"), filename=str(graph_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "ChatGoogleGenerativeAI":
+                kw_names = {kw.arg for kw in node.keywords}
+                assert "timeout" in kw_names, f"{graph_path}:{node.lineno} -> ChatGoogleGenerativeAI missing timeout="
+                assert "max_retries" in kw_names, f"{graph_path}:{node.lineno} -> ChatGoogleGenerativeAI missing max_retries="

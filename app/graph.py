@@ -17,7 +17,9 @@ load_dotenv()
 
 PINNED_MODEL = "gemini-2.5-flash"
 MAX_ATTEMPTS = 2
+MAX_QUERIES_PER_ATTEMPT = 2  # Guarantees <= 8 total steps across 2 attempts ((1 plan + 2 search + 1 eval) * 2)
 LLM_TIMEOUT_SECONDS = 30.0
+LLM_MAX_RETRIES = 1
 TAVILY_TIMEOUT_SECONDS = 15.0
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
@@ -61,13 +63,14 @@ def _load_prompt(filename: str) -> str:
 
 @lru_cache(maxsize=1)
 def get_llm() -> ChatGoogleGenerativeAI:
-    api_key = os.getenv("GOOGLE_API_KEY")
+    api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
     if not api_key:
-        raise RuntimeError("GOOGLE_API_KEY is not set in .env.")
+        raise RuntimeError("GOOGLE_API_KEY (or GEMINI_API_KEY) is not set in .env.")
     return ChatGoogleGenerativeAI(
         model=PINNED_MODEL,
         temperature=0.2,
         timeout=LLM_TIMEOUT_SECONDS,
+        max_retries=LLM_MAX_RETRIES,
         google_api_key=api_key,
     )
 
@@ -111,10 +114,10 @@ def build_scout_graph(
         planner = llm_factory().with_structured_output(SearchQueryPlan)
         plan: SearchQueryPlan = planner.invoke(prompt)
 
-        # Deduplicate planned queries cleanly within a single attempt
+        # Deduplicate planned queries cleanly and bound to MAX_QUERIES_PER_ATTEMPT
         unique_queries: list[str] = []
         seen_q: set[str] = set()
-        for q in plan.queries[:3]:
+        for q in plan.queries[:MAX_QUERIES_PER_ATTEMPT]:
             norm = q.strip()
             if norm and norm.lower() not in seen_q:
                 seen_q.add(norm.lower())

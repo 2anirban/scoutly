@@ -1,4 +1,5 @@
-"""Business logic layer for Scoutly Auth, Candidate CRUD, and LangGraph Job Scouting."""
+"""Business logic layer for Scoutly Auth, Candidate CRUD, Job Matches CRUD, and LangGraph Job Scouting."""
+import logging
 import os
 from typing import List, Optional
 
@@ -17,6 +18,8 @@ from app.one_way_doors import (
 )
 from app.schemas import CandidateSignup, CandidateUpdate, LoginRequest
 from app.security import is_safe_public_url, strip_external_markdown_images
+
+logger = logging.getLogger("scoutly")
 
 
 def signup_candidate(db: Session, payload: CandidateSignup) -> Candidate:
@@ -111,25 +114,31 @@ def _agent_scout_enabled() -> bool:
     return os.getenv("AGENT_SCOUT_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
 
 
+def _degraded_scout_response(db: Session, candidate_id: int, summary: str) -> dict:
+    cached_jobs = list(
+        db.scalars(
+            select(JobMatch)
+            .where(JobMatch.candidate_id == candidate_id)
+            .order_by(JobMatch.match_score.desc(), JobMatch.id.desc())
+        ).all()
+    )
+    return {
+        "candidate_id": candidate_id,
+        "agent_summary": summary,
+        "attempts_used": 0,
+        "degraded": True,
+        "jobs_found": cached_jobs,
+    }
+
+
 def run_job_scout_for_candidate(db: Session, candidate: Candidate) -> dict:
     candidate_id = candidate.id
 
     # 1-Click Kill-Switch: degrade cleanly to cached DB matches in <100ms
     if not _agent_scout_enabled():
-        cached_jobs = list(
-            db.scalars(
-                select(JobMatch)
-                .where(JobMatch.candidate_id == candidate_id)
-                .order_by(JobMatch.match_score.desc())
-            ).all()
+        return _degraded_scout_response(
+            db, candidate_id, "AI scouting is temporarily disabled; returning cached matches."
         )
-        return {
-            "candidate_id": candidate_id,
-            "agent_summary": "AI scouting is temporarily disabled; returning cached matches.",
-            "attempts_used": 0,
-            "degraded": True,
-            "jobs_found": cached_jobs,
-        }
 
     initial_state = {
         "candidate_profile": {
@@ -150,38 +159,51 @@ def run_job_scout_for_candidate(db: Session, candidate: Candidate) -> dict:
         "trajectory": [],
     }
 
-    # Release the DB transaction/connection back to the pool during slow LLM + Tavily calls
+    # Release the DB transaction/connection back to the pool during slow LLM + Tavily + DNS calls
     db.rollback()
 
-    final_state = scout_graph.invoke(initial_state)
+    try:
+        final_state = scout_graph.invoke(initial_state)
+    except Exception as exc:
+        logger.warning("AI job scout failed for candidate=%s: %s", candidate_id, exc)
+        return _degraded_scout_response(
+            db,
+            candidate_id,
+            "AI scouting is temporarily unavailable; returning cached matches.",
+        )
 
-    saved_matches: List[JobMatch] = []
+    # Pre-validate all URLs & sanitize text BEFORE opening any DB transaction (no DNS while holding a DB connection!)
+    validated_rows: list[dict] = []
     for job in final_state.get("evaluated_jobs", []):
         apply_url = str(job.get("apply_url", "")).strip()
         if not apply_url or not is_safe_public_url(apply_url):
             continue
-
         salary_val = job.get("salary")
-        match = JobMatch(
-            candidate_id=candidate_id,
-            title=str(job["title"])[:200],
-            company=str(job["company"])[:150],
-            location=str(job.get("location", "Flexible"))[:150],
-            work_mode=str(job.get("work_mode", "Unknown"))[:50],
-            salary=str(salary_val)[:100] if salary_val else None,
-            apply_url=apply_url,
-            match_score=max(0, min(100, int(job["match_score"]))),
-            why_it_fits=strip_external_markdown_images(str(job["why_it_fits"])),
-            matched_skills=list(job.get("matched_skills", [])),
-            status="discovered",
+        validated_rows.append(
+            {
+                "candidate_id": candidate_id,
+                "title": str(job["title"])[:200],
+                "company": str(job["company"])[:150],
+                "location": str(job.get("location", "Flexible"))[:150],
+                "work_mode": str(job.get("work_mode", "Unknown"))[:50],
+                "salary": str(salary_val)[:100] if salary_val else None,
+                "apply_url": apply_url,
+                "match_score": max(0, min(100, int(job["match_score"]))),
+                "why_it_fits": strip_external_markdown_images(str(job["why_it_fits"])),
+                "matched_skills": list(job.get("matched_skills", [])),
+                "status": "discovered",
+            }
         )
+
+    saved_matches: List[JobMatch] = []
+    for row in validated_rows:
+        match = JobMatch(**row)
         try:
             with db.begin_nested():
                 db.add(match)
                 db.flush()
             saved_matches.append(match)
         except IntegrityError:
-            # Duplicate (candidate_id, apply_url) safely skipped via SAVEPOINT rollback
             continue
 
     db.commit()
